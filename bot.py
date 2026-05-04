@@ -1,10 +1,11 @@
 import hashlib
+import json
 import logging
 import os
 import re
 import sqlite3
-import time
 import threading
+import time
 from datetime import timezone
 from html import unescape
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -38,13 +39,12 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5-mini")
 
 CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "5"))
 MIN_RULE_SCORE = int(os.getenv("MIN_RULE_SCORE", "5"))
-MIN_AI_IMPORTANCE = int(os.getenv("MIN_AI_IMPORTANCE", "8"))
+MIN_AI_IMPORTANCE = int(os.getenv("MIN_AI_IMPORTANCE", "9"))
 MAX_POSTS_PER_RUN = int(os.getenv("MAX_POSTS_PER_RUN", "2"))
 
 OPENAI_ENABLED = os.getenv("OPENAI_ENABLED", "true").lower() == "true"
 DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
 SEND_WITHOUT_AI = os.getenv("SEND_WITHOUT_AI", "false").lower() == "true"
-POST_LANGUAGE = os.getenv("POST_LANGUAGE", "ru")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "news.db")
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "20"))
 MAX_SUMMARY_CHARS = int(os.getenv("MAX_SUMMARY_CHARS", "1200"))
@@ -110,12 +110,18 @@ LOW_PRIORITY_PATTERNS = {
     r"\bnewsletter\b": -3,
     r"\bmarket wrap\b": -3,
     r"\bweek ahead\b": -3,
+    r"\bmorning minute\b": -4,
+    r"\bunder exposed\b": -4,
+    r"\binterview\b": -3,
+    r"\bdaily\b": -3,
+    r"\brecap\b": -4,
+    r"\bpredictions\b": -4,
 }
 
 SYSTEM_PROMPT = (
     "Ты редактор крипто-новостного Telegram-канала. "
     "Оценивай только важность новости для широкой крипто-аудитории и ее возможное влияние на рынок. "
-    "Игнорируй маркетинговый шум, обучающие материалы и второстепенные анонсы. "
+    "Игнорируй маркетинговый шум, обучающие материалы, дайджесты, интервью, подборки и второстепенные анонсы. "
     "Отвечай строго JSON-объектом без markdown."
 )
 
@@ -132,10 +138,10 @@ USER_PROMPT_TEMPLATE = """
 
 Правила:
 - Публиковать только если новость действительно важная или может заметно повлиять на рынок, ликвидность, доступ к активам, безопасность средств, регуляцию, крупные сети или топ-биржи.
-- Не публиковать обычные обзоры, гайды, еженедельные дайджесты, маркетинговые анонсы без рыночной значимости.
-- Публиковать только новости высокой важности.
-- Если важность ниже 8 из 10 - publish должен быть false.
+- Не публиковать обычные обзоры, гайды, еженедельные дайджесты, маркетинговые анонсы, интервью и подборки без рыночной значимости.
+- Если важность ниже {min_ai_importance} из 10 - publish должен быть false.
 - Не считать обычное упоминание ETF достаточной причиной для публикации.
+- Не публиковать новости формата: рынок вырос, рынок упал, монета выросла на X%, прогнозы цены, интервью, мнения и обзоры дня.
 - В конце text_ru добавь строку: Источник: <source_name>
 - Не используй эмодзи.
 - Не используй длинное тире.
@@ -253,22 +259,27 @@ def source_name_from_url(url: str) -> str:
 def score_text(title: str, summary: str) -> int:
     text = f"{title} {summary}".lower()
     score = 0
+
     for pattern, value in HIGH_PRIORITY_PATTERNS.items():
         if re.search(pattern, text, flags=re.I):
             score += value
+
     for pattern, value in LOW_PRIORITY_PATTERNS.items():
         if re.search(pattern, text, flags=re.I):
             score += value
+
     return score
 
 
 def fetch_feed_entries(feed_url: str) -> List[Dict[str, Any]]:
     logger.info("Loading feed: %s", feed_url)
     parsed = feedparser.parse(feed_url)
+
     if parsed.bozo:
         logger.warning("Feed parsing warning for %s: %s", feed_url, getattr(parsed, "bozo_exception", "unknown"))
 
     items: List[Dict[str, Any]] = []
+
     for entry in parsed.entries:
         title = (entry.get("title") or "").strip()
         link = (entry.get("link") or "").strip()
@@ -351,6 +362,7 @@ def ai_filter_and_rewrite(client: Any, item: Dict[str, Any]) -> Optional[Dict[st
         link=item["link"],
         published=item.get("published", ""),
         summary=item.get("summary", ""),
+        min_ai_importance=MIN_AI_IMPORTANCE,
     )
 
     response = client.responses.create(
@@ -362,11 +374,7 @@ def ai_filter_and_rewrite(client: Any, item: Dict[str, Any]) -> Optional[Dict[st
         text={"format": {"type": "json_object"}},
     )
 
-    raw = response.output_text
-
-    import json
-    data = json.loads(raw)
-
+    data = json.loads(response.output_text)
     return data
 
 
@@ -407,11 +415,11 @@ def process_item(db: NewsDB, client: Optional[Any], item: Dict[str, Any]) -> Tup
 
         db.insert_item(item)
 
+        if item["ai_importance"] < MIN_AI_IMPORTANCE:
+            return False, f"ai_low_importance={item['ai_importance']} min_required={MIN_AI_IMPORTANCE}"
+
         if not item["ai_publish"]:
             return False, f"ai_rejected importance={item['ai_importance']}"
-
-        if item["ai_importance"] < MIN_AI_IMPORTANCE:
-            return False, f"ai_low_importance={item['ai_importance']}"
 
         title_ru = (ai_data.get("title_ru") or item["title"])[:200]
         text_ru = (ai_data.get("text_ru") or item.get("summary") or item["title"])[:900]
@@ -485,6 +493,8 @@ def run_once() -> None:
 
                 total_new += 1
 
+                logger.info("%s | %s | %s", item["source_name"], item["title"][:120], reason)
+
                 if posted:
                     total_posted += 1
 
@@ -492,8 +502,6 @@ def run_once() -> None:
                         logger.info("Max posts per run reached: %s", MAX_POSTS_PER_RUN)
                         logger.info("Scan stopped early. processed=%s posted=%s", total_new, total_posted)
                         return
-
-                logger.info("%s | %s | %s", item["source_name"], item["title"][:120], reason)
 
                 time.sleep(1)
 
@@ -526,6 +534,12 @@ def main() -> None:
     scheduler.add_job(run_once, "interval", minutes=CHECK_INTERVAL_MINUTES, max_instances=1)
 
     logger.info("Bot started. Interval: %s minutes", CHECK_INTERVAL_MINUTES)
+    logger.info(
+        "Filters: MIN_RULE_SCORE=%s | MIN_AI_IMPORTANCE=%s | MAX_POSTS_PER_RUN=%s",
+        MIN_RULE_SCORE,
+        MIN_AI_IMPORTANCE,
+        MAX_POSTS_PER_RUN,
+    )
 
     run_once()
     scheduler.start()
