@@ -4,14 +4,16 @@ import os
 import re
 import sqlite3
 import time
-from datetime import datetime, timezone
+import threading
+from datetime import timezone
 from html import unescape
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import feedparser
 import requests
-from apscheduler.schedulers.blocking import BlockingScheduler
+from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 
 try:
@@ -33,8 +35,12 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5-mini")
+
 CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "5"))
 MIN_RULE_SCORE = int(os.getenv("MIN_RULE_SCORE", "5"))
+MIN_AI_IMPORTANCE = int(os.getenv("MIN_AI_IMPORTANCE", "8"))
+MAX_POSTS_PER_RUN = int(os.getenv("MAX_POSTS_PER_RUN", "2"))
+
 OPENAI_ENABLED = os.getenv("OPENAI_ENABLED", "true").lower() == "true"
 DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
 SEND_WITHOUT_AI = os.getenv("SEND_WITHOUT_AI", "false").lower() == "true"
@@ -55,7 +61,6 @@ RSS_FEEDS = [
 ]
 
 HIGH_PRIORITY_PATTERNS = {
-    r"\betf\b": 4,
     r"\bsec\b": 4,
     r"\bcftc\b": 3,
     r"\blawsuit\b": 4,
@@ -128,6 +133,9 @@ USER_PROMPT_TEMPLATE = """
 Правила:
 - Публиковать только если новость действительно важная или может заметно повлиять на рынок, ликвидность, доступ к активам, безопасность средств, регуляцию, крупные сети или топ-биржи.
 - Не публиковать обычные обзоры, гайды, еженедельные дайджесты, маркетинговые анонсы без рыночной значимости.
+- Публиковать только новости высокой важности.
+- Если важность ниже 8 из 10 - publish должен быть false.
+- Не считать обычное упоминание ETF достаточной причиной для публикации.
 - В конце text_ru добавь строку: Источник: <source_name>
 - Не используй эмодзи.
 - Не используй длинное тире.
@@ -139,6 +147,24 @@ LINK: {link}
 PUBLISHED: {published}
 SUMMARY: {summary}
 """.strip()
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"Crypto RSS bot is running")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> None:
+    port = int(os.getenv("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    logger.info("Health server started on port %s", port)
+    server.serve_forever()
 
 
 class NewsDB:
@@ -213,18 +239,15 @@ def clean_html(text: str) -> str:
     return text[:MAX_SUMMARY_CHARS]
 
 
-
 def make_news_hash(title: str, link: str) -> str:
     base = f"{title.strip().lower()}|{link.strip()}"
     return hashlib.sha256(base.encode("utf-8")).hexdigest()
-
 
 
 def source_name_from_url(url: str) -> str:
     netloc = urlparse(url).netloc.lower()
     netloc = netloc.replace("www.", "")
     return netloc
-
 
 
 def score_text(title: str, summary: str) -> int:
@@ -239,7 +262,6 @@ def score_text(title: str, summary: str) -> int:
     return score
 
 
-
 def fetch_feed_entries(feed_url: str) -> List[Dict[str, Any]]:
     logger.info("Loading feed: %s", feed_url)
     parsed = feedparser.parse(feed_url)
@@ -252,8 +274,10 @@ def fetch_feed_entries(feed_url: str) -> List[Dict[str, Any]]:
         link = (entry.get("link") or "").strip()
         summary = clean_html(entry.get("summary") or entry.get("description") or "")
         published = entry.get("published") or entry.get("updated") or ""
+
         if not title or not link:
             continue
+
         items.append(
             {
                 "title": title,
@@ -263,15 +287,8 @@ def fetch_feed_entries(feed_url: str) -> List[Dict[str, Any]]:
                 "source_name": source_name_from_url(feed_url),
             }
         )
+
     return items
-
-
-
-def build_telegram_message(title_ru: str, text_ru: str, link: str) -> str:
-    safe_text = text_ru.strip()
-    safe_title = title_ru.strip()
-    return f"<b>{escape_html(safe_title)}</b>\n\n{escape_html(safe_text)}\n\n<a href=\"{link}\">Читать подробнее</a>"
-
 
 
 def escape_html(text: str) -> str:
@@ -281,6 +298,11 @@ def escape_html(text: str) -> str:
         .replace(">", "&gt;")
     )
 
+
+def build_telegram_message(title_ru: str, text_ru: str, link: str) -> str:
+    safe_text = text_ru.strip()
+    safe_title = title_ru.strip()
+    return f"<b>{escape_html(safe_title)}</b>\n\n{escape_html(safe_text)}\n\n<a href=\"{link}\">Читать подробнее</a>"
 
 
 def send_to_telegram(message_html: str) -> None:
@@ -298,25 +320,28 @@ def send_to_telegram(message_html: str) -> None:
         "parse_mode": "HTML",
         "disable_web_page_preview": False,
     }
+
     response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
     response.raise_for_status()
+
     data = response.json()
     if not data.get("ok"):
         raise RuntimeError(f"Telegram API error: {data}")
 
 
-
 def get_openai_client() -> Optional[Any]:
     if not OPENAI_ENABLED:
         return None
+
     if not OPENAI_API_KEY:
         logger.warning("OPENAI_ENABLED=true, but OPENAI_API_KEY is empty")
         return None
+
     if OpenAI is None:
         logger.warning("Package openai is not installed")
         return None
-    return OpenAI(api_key=OPENAI_API_KEY)
 
+    return OpenAI(api_key=OPENAI_API_KEY)
 
 
 def ai_filter_and_rewrite(client: Any, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -336,12 +361,13 @@ def ai_filter_and_rewrite(client: Any, item: Dict[str, Any]) -> Optional[Dict[st
         ],
         text={"format": {"type": "json_object"}},
     )
+
     raw = response.output_text
+
     import json
-
     data = json.loads(raw)
-    return data
 
+    return data
 
 
 def process_item(db: NewsDB, client: Optional[Any], item: Dict[str, Any]) -> Tuple[bool, str]:
@@ -366,6 +392,7 @@ def process_item(db: NewsDB, client: Optional[Any], item: Dict[str, Any]) -> Tup
         return False, f"low_rule_score={item['rule_score']}"
 
     ai_data = None
+
     if client is not None:
         try:
             ai_data = ai_filter_and_rewrite(client, item)
@@ -377,16 +404,23 @@ def process_item(db: NewsDB, client: Optional[Any], item: Dict[str, Any]) -> Tup
         item["ai_publish"] = bool(ai_data.get("publish", False))
         item["category"] = (ai_data.get("category") or "other")[:50]
         item["posted"] = False
+
         db.insert_item(item)
 
         if not item["ai_publish"]:
             return False, f"ai_rejected importance={item['ai_importance']}"
 
+        if item["ai_importance"] < MIN_AI_IMPORTANCE:
+            return False, f"ai_low_importance={item['ai_importance']}"
+
         title_ru = (ai_data.get("title_ru") or item["title"])[:200]
         text_ru = (ai_data.get("text_ru") or item.get("summary") or item["title"])[:900]
+
         message = build_telegram_message(title_ru, text_ru, item["link"])
+
         send_to_telegram(message)
         db.mark_posted(news_hash)
+
         return True, f"posted_ai importance={item['ai_importance']} category={item['category']}"
 
     if SEND_WITHOUT_AI:
@@ -396,6 +430,7 @@ def process_item(db: NewsDB, client: Optional[Any], item: Dict[str, Any]) -> Tup
             f"{item.get('summary', '')[:450]}\n\n"
             f"Источник: {item['source_name']}"
         )
+
         item.update(
             {
                 "ai_importance": None,
@@ -404,10 +439,14 @@ def process_item(db: NewsDB, client: Optional[Any], item: Dict[str, Any]) -> Tup
                 "posted": False,
             }
         )
+
         db.insert_item(item)
+
         message = build_telegram_message(fallback_title, fallback_text, item["link"])
+
         send_to_telegram(message)
         db.mark_posted(news_hash)
+
         return True, "posted_without_ai"
 
     item.update(
@@ -418,13 +457,15 @@ def process_item(db: NewsDB, client: Optional[Any], item: Dict[str, Any]) -> Tup
             "posted": False,
         }
     )
-    db.insert_item(item)
-    return False, "ai_unavailable"
 
+    db.insert_item(item)
+
+    return False, "ai_unavailable"
 
 
 def run_once() -> None:
     logger.info("Starting scan")
+
     db = NewsDB(DATABASE_PATH)
     client = get_openai_client()
 
@@ -441,36 +482,56 @@ def run_once() -> None:
         for item in items:
             try:
                 posted, reason = process_item(db, client, item)
+
                 total_new += 1
+
                 if posted:
                     total_posted += 1
+
+                    if total_posted >= MAX_POSTS_PER_RUN:
+                        logger.info("Max posts per run reached: %s", MAX_POSTS_PER_RUN)
+                        logger.info("Scan stopped early. processed=%s posted=%s", total_new, total_posted)
+                        return
+
                 logger.info("%s | %s | %s", item["source_name"], item["title"][:120], reason)
+
                 time.sleep(1)
+
             except Exception as exc:
                 logger.exception("Failed to process item %s: %s", item.get("link"), exc)
 
     logger.info("Scan finished. processed=%s posted=%s", total_new, total_posted)
 
 
-
 def validate_env() -> None:
     missing = []
+
     if not TELEGRAM_BOT_TOKEN:
         missing.append("TELEGRAM_BOT_TOKEN")
+
     if not TELEGRAM_CHANNEL_ID:
         missing.append("TELEGRAM_CHANNEL_ID")
+
     if missing and not DRY_RUN:
         raise RuntimeError(f"Заполните переменные окружения: {', '.join(missing)}")
 
 
-
 def main() -> None:
     validate_env()
-    scheduler = BlockingScheduler(timezone=timezone.utc)
+
+    health_thread = threading.Thread(target=start_health_server, daemon=True)
+    health_thread.start()
+
+    scheduler = BackgroundScheduler(timezone=timezone.utc)
     scheduler.add_job(run_once, "interval", minutes=CHECK_INTERVAL_MINUTES, max_instances=1)
+
     logger.info("Bot started. Interval: %s minutes", CHECK_INTERVAL_MINUTES)
+
     run_once()
     scheduler.start()
+
+    while True:
+        time.sleep(60)
 
 
 if __name__ == "__main__":
